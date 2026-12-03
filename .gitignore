@@ -1,0 +1,22 @@
+# Operator config and generated runtime state
+deploy.yaml
+.headscale-easy-deploy/
+.env
+
+# Rendered configs
+caddy/Caddyfile
+
+# Python
+*.pyc
+__pycache__/
+.pycache/
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/

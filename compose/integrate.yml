@@ -1,0 +1,11 @@
+---
+services:
+  headscale:
+    networks:
+      - headscale-net
+      - easydeploy-net
+
+networks:
+  easydeploy-net:
+    external: true
+    name: easydeploy-net

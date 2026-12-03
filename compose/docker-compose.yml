@@ -1,0 +1,30 @@
+---
+services:
+  headscale:
+    container_name: headscale
+    image: ${HEADSCALE_IMAGE}
+    restart: unless-stopped
+    command: ["serve"]
+    read_only: true
+    tmpfs:
+      - /var/run/headscale
+    volumes:
+      - ${HEADSCALE_CONFIG_DIR}:/etc/headscale:ro
+      - ${HEADSCALE_DATA_DIR}:/var/lib/headscale
+    healthcheck:
+      test: ["CMD", "headscale", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - headscale-net
+
+networks:
+  headscale-net:
+    name: headscale-net

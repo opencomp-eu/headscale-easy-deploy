@@ -1,0 +1,93 @@
+# Headscale Easy Deploy
+
+A private [Tailscale](https://tailscale.com/) network (a *tailnet*) for a workspace, run by [Headscale](https://headscale.net/), the open-source Tailscale control server. People install the ordinary Tailscale app on a laptop or phone, point it at this server, and sign in with their workspace (Kanidm) account. Device coordination, relaying, and the user list stay on this VPS; Tailscale Inc. is not involved.
+
+On an [easydeploy-engine](https://github.com/opencomp-eu/easydeploy-engine) VPS, Headscale is an optional add-on on either deployment path. The engine registers it with Kanidm, so there is nothing to paste by hand.
+
+## Quick start
+
+With the engine (recommended), run `bash wizard.sh` in `easydeploy-engine` and answer **y** to *Enable Headscale*, or set `services.headscale.enabled: true` in `engine.yaml` and run `bash apply.sh` there.
+
+On its own:
+
+```bash
+git clone --recurse-submodules https://github.com/opencomp-eu/headscale-easy-deploy.git
+cd headscale-easy-deploy
+bash wizard.sh
+```
+
+Before you start:
+
+- Point DNS for the Headscale domain (for example `hs.example.com`) at the server.
+- Open TCP 443 and, with the embedded relay, UDP 3479 (STUN).
+
+## Joining the tailnet
+
+```bash
+tailscale up --login-server https://hs.example.com
+```
+
+The command opens a browser at Kanidm. Only members of the Kanidm group **`tailnet-users`** may join. The person who ran the setup wizard is added automatically. Add others to the group in the Kanidm Admin UI (`https://admin.<organisation domain>`), or list it under that person's `groups` in the Kanidm kit's `deploy.yaml`.
+
+On phones and desktops, open Tailscale's settings, choose *Use a custom coordination server* (or *Alternate server*), and enter `https://hs.example.com`.
+
+Servers and other devices without a browser use a pre-auth key:
+
+```bash
+bash headscale.sh users list                                  # find the user ID
+bash headscale.sh preauthkeys create --user 1 --expiration 1h
+tailscale up --login-server https://hs.example.com --authkey <key>
+```
+
+## Administration
+
+`headscale.sh` runs the Headscale CLI inside the container:
+
+```bash
+bash headscale.sh nodes list
+bash headscale.sh nodes expire -i 3      # sign a device out
+bash headscale.sh nodes delete -i 3
+bash headscale.sh users list
+```
+
+## Configuration
+
+See [`deploy.yaml.example`](deploy.yaml.example). The main settings:
+
+| Key | Default | What it does |
+|---|---|---|
+| `headscale.domain` | | Login server hostname (`server_url`) |
+| `headscale.node_expiry` | `4320h` | How long a device stays signed in (180 days; `0` means never) |
+| `dns.base_domain` | `tailnet.<org>` | MagicDNS suffix: devices are `<name>.tailnet.example.com`. It must not be the Headscale domain or a parent of it. |
+| `dns.nameservers` | Quad9 | Resolvers handed to devices |
+| `dns.extra_records` | none | A/AAAA names answered only inside the tailnet |
+| `derp.enabled` | `true` | Run the relay on this server (STUN on `derp.stun_port`, 3479) |
+| `derp.include_tailscale_relays` | `false` | Also offer Tailscale's public relays |
+| `policy.file` | none | Your own [policy](https://headscale.net/stable/ref/policy/) (HuJSON). Without it, every device may reach every other device. |
+
+`apply.sh` renders Headscale's `config.yaml`, the policy, and the OIDC client secret into `.headscale-easy-deploy/config/`, which is mounted read-only at `/etc/headscale`. Edit `deploy.yaml` and re-run `bash apply.sh`; it recreates the container only when the rendered files change.
+
+### Sign-in
+
+The engine writes `.headscale-easy-deploy/integration/oidc-provider.yaml`. It holds:
+
+- the Kanidm issuer (`https://<kanidm>/oauth2/openid/headscale`);
+- the client ID;
+- a reference to the client secret that the Kanidm kit creates when it applies.
+
+PKCE (S256) is always on, because Kanidm requires it.
+
+To use another OpenID Connect provider, set `auth.oidc.managed: false` and describe it under `auth.oidc` (`issuer`, `client_id`, `client_secret`). Without any provider, devices join with pre-auth keys only.
+
+On a fresh engine deploy, this kit starts before the shared Caddy, so Kanidm is not reachable yet. Headscale starts anyway with CLI sign-in only. Once Caddy is up, the engine runs `apply.sh --reload-identity`, which restarts Headscale so it loads Kanidm.
+
+## Backups
+
+`bash backup.sh` stores `deploy.yaml`, `.headscale-easy-deploy/`, and `headscale.data_dir`. That covers the SQLite database and the server's Noise and DERP keys. Losing the Noise key signs every device out. Use `--cold` for a consistent database copy. Restore with `bash restore.sh --latest --yes`.
+
+## Development
+
+```bash
+uv sync --dev
+uv run pytest
+```

@@ -1,0 +1,96 @@
+# headscale-easy-deploy — operator configuration
+# Copy to deploy.yaml and run: bash apply.sh   (or run: bash wizard.sh)
+
+headscale:
+  # Public hostname of the login server. Devices join with:
+  #   tailscale up --login-server https://<domain>
+  domain: hs.example.com
+  image: docker.io/headscale/headscale
+  tag: "0.29.8"
+  # Holds db.sqlite and the server's Noise and DERP keys.
+  data_dir: /var/lib/headscale
+  # How long a device stays signed in before its owner signs in again.
+  # Go duration; 0 means never. 4320h is 180 days, the same as Tailscale.
+  node_expiry: 4320h
+  log_level: info
+
+# Tailnet addresses. Both ranges must sit inside Tailscale's ranges
+# (100.64.0.0/10 and fd7a:115c:a1e0::/48).
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+
+# MagicDNS: devices are reachable as <device>.<base_domain>.
+# base_domain must not be the Headscale domain or a parent of it
+# (tailnet.example.com is fine with hs.example.com; example.com is not).
+dns:
+  magic_dns: true
+  base_domain: tailnet.example.com
+  # Resolvers handed to devices. Quad9 by default.
+  nameservers:
+    - 9.9.9.9
+    - 149.112.112.112
+    - 2620:fe::fe
+    - 2620:fe::9
+  # Extra names served only inside the tailnet, for example to reach a service
+  # on this server by its tailnet address:
+  # extra_records:
+  #   - name: cloud.example.com
+  #     type: A
+  #     value: 100.64.0.1
+  extra_records: []
+
+# Relay (DERP) for devices that cannot reach each other directly. Traffic stays
+# end-to-end encrypted. The embedded relay runs on this server over HTTPS (443)
+# and needs STUN on UDP stun_port open in the firewall. 3479 avoids the TURN
+# port Nextcloud Talk uses (3478).
+derp:
+  enabled: true
+  stun_port: 3479
+  # Also offer Tailscale's public relays as a fallback.
+  include_tailscale_relays: false
+
+# Who may reach what inside the tailnet (Headscale policy, HuJSON).
+# Leave file empty for the default: every device may reach every other device.
+# Set file to a policy you maintain, e.g. /etc/headscale-policy.hujson.
+policy:
+  file: ""
+
+# auth.oidc.provider: kanidm — written by easydeploy-engine (same VPS).
+# People sign in through Kanidm when they add a device; only members of the
+# Kanidm group tailnet-users may join. Set auth.oidc.managed: false to use
+# pre-auth keys only, or describe another OpenID Connect provider:
+# auth:
+#   oidc:
+#     managed: false
+#     issuer: https://sso.example.com/realms/acme
+#     client_id: headscale
+#     client_secret: "..."
+#     pkce: true
+
+proxy:
+  type: caddy
+  # standalone — this kit runs its own Caddy on :443 (single-service VPS)
+  # integrate — join easydeploy-net; easydeploy-engine owns Caddy (multi-service VPS)
+  mode: standalone
+  integrate:
+    network: easydeploy-net
+
+# Optional Borg backup repository and automatic schedule.
+# Backups include this file, generated state, and headscale.data_dir.
+backup:
+  enabled: false
+  repository:
+    type: local
+    path: /var/backups/headscale
+    # For SFTP repositories, set type, host, user, path, and ssh_key_path.
+    encryption: repokey
+  schedule:
+    enabled: false
+    calendar: "*-*-* 03:00:00"
+    persistent: true
+  retention:
+    keep_daily: 7
+    keep_weekly: 4
+    keep_monthly: 6
+    keep_yearly: 0

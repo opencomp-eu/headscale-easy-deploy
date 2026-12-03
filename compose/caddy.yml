@@ -1,0 +1,22 @@
+---
+services:
+  caddy:
+    container_name: headscale_caddy
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - headscale
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ${HED_CADDYFILE}:/etc/caddy/Caddyfile:ro
+      - headscale_caddy_data:/data
+      - headscale_caddy_config:/config
+    networks:
+      - headscale-net
+
+volumes:
+  headscale_caddy_data:
+  headscale_caddy_config:
