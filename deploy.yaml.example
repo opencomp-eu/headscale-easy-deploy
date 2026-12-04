@@ -4,7 +4,7 @@
 headscale:
   # Public hostname of the login server. Devices join with:
   #   tailscale up --login-server https://<domain>
-  domain: hs.example.com
+  domain: vpn.example.com
   image: docker.io/headscale/headscale
   tag: "0.29.8"
   # Holds db.sqlite and the server's Noise and DERP keys.
@@ -22,7 +22,7 @@ prefixes:
 
 # MagicDNS: devices are reachable as <device>.<base_domain>.
 # base_domain must not be the Headscale domain or a parent of it
-# (tailnet.example.com is fine with hs.example.com; example.com is not).
+# (tailnet.example.com is fine with vpn.example.com; example.com is not).
 dns:
   magic_dns: true
   base_domain: tailnet.example.com
@@ -33,7 +33,7 @@ dns:
     - 2620:fe::fe
     - 2620:fe::9
   # Extra names served only inside the tailnet, for example to reach a service
-  # on this server by its tailnet address:
+  # on this server by its tailnet address (printed by apply.sh as "This server"):
   # extra_records:
   #   - name: cloud.example.com
   #     type: A
@@ -50,9 +50,23 @@ derp:
   # Also offer Tailscale's public relays as a fallback.
   include_tailscale_relays: false
 
+# This server joins the tailnet too, as <hostname>.<dns.base_domain>, so devices
+# on the tailnet reach it directly: SSH, and any service it publishes (see
+# dns.extra_records to serve a service's public name with this address inside
+# the tailnet). It joins as tag:server, so it never expires. Its tailnet
+# address is printed after apply and shown by: bash headscale.sh nodes list
+node:
+  enabled: true
+  hostname: server
+  image: docker.io/tailscale/tailscale
+  tag: "v1.104.7"
+  # Holds this server's tailnet identity; backed up with the rest.
+  state_dir: /var/lib/headscale-node
+
 # Who may reach what inside the tailnet (Headscale policy, HuJSON).
 # Leave file empty for the default: every device may reach every other device.
-# Set file to a policy you maintain, e.g. /etc/headscale-policy.hujson.
+# Set file to a policy you maintain, e.g. /etc/headscale-policy.hujson. With
+# node.enabled, it must define the server's tag: "tagOwners": {"tag:server": []}.
 policy:
   file: ""
 

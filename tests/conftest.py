@@ -9,9 +9,10 @@ from scripts import apply
 
 def base_config(tmp_path: Path, **overrides) -> dict:
     config = {
-        "headscale": {"domain": "hs.acme.test", "data_dir": str(tmp_path / "data")},
+        "headscale": {"domain": "vpn.acme.test", "data_dir": str(tmp_path / "data")},
         "dns": {"base_domain": "tailnet.acme.test"},
         "derp": {"enabled": True, "stun_port": 3479},
+        "node": {"enabled": True, "state_dir": str(tmp_path / "node")},
         "proxy": {"mode": "integrate"},
     }
     config.update(overrides)

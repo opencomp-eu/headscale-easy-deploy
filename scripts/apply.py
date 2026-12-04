@@ -13,6 +13,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,21 @@ CONTAINER_DATA_DIR = "/var/lib/headscale"
 
 DEFAULT_IMAGE = "docker.io/headscale/headscale"
 DEFAULT_TAG = "0.29.8"
+NODE_CONTAINER = "headscale_node"
+DEFAULT_NODE_IMAGE = "docker.io/tailscale/tailscale"
+DEFAULT_NODE_TAG = "v1.104.7"
+DEFAULT_NODE_STATE_DIR = "/var/lib/headscale-node"
+DEFAULT_NODE_HOSTNAME = "server"
+# The server's own tailnet device is tagged rather than owned by a person, so
+# it never expires and survives that person leaving.
+NODE_TAG = "tag:server"
+# Headscale's API on the host's loopback, for this server's own tailscaled.
+# Signing in this way needs neither Caddy nor public DNS, so it works on the
+# first apply of a fresh engine deploy. Noise encrypts the control protocol
+# itself, so plain HTTP on loopback is fine. tailscaled remembers this URL;
+# do not change it once the server has joined.
+NODE_CONTROL_PORT = 18080
+NODE_CONTROL_URL = f"http://127.0.0.1:{NODE_CONTROL_PORT}"
 DEFAULT_NAMESERVERS = ("9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")
 TAILSCALE_DERP_MAP = "https://controlplane.tailscale.com/derpmap/default"
 # Docker's default address pools: Caddy reaches Headscale from one of these.
@@ -57,8 +73,13 @@ TRUSTED_PROXIES = ("172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8")
 TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 # Every device may reach every other device (Headscale policy, grants form).
-DEFAULT_POLICY = {"grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}]}
-PLACEHOLDER_DOMAINS = frozenset({"hs.example.com", "example.com", "tailnet.example.com"})
+# tag:server is the tag this VPS joins with; only pre-auth keys can apply it.
+DEFAULT_POLICY = {
+    "tagOwners": {NODE_TAG: []},
+    "grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}],
+}
+PLACEHOLDER_DOMAINS = frozenset({"vpn.example.com", "example.com", "tailnet.example.com"})
+LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
 DURATION_RE = re.compile(r"^(0|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+)$")
 
@@ -185,6 +206,23 @@ def policy_file(config: dict) -> Path | None:
     return Path(raw).expanduser() if raw else None
 
 
+def node_enabled(config: dict) -> bool:
+    return to_bool(section(config, "node").get("enabled", True))
+
+
+def node_hostname(config: dict) -> str:
+    return str(section(config, "node").get("hostname") or DEFAULT_NODE_HOSTNAME).strip().lower()
+
+
+def node_image(config: dict) -> str:
+    block = section(config, "node")
+    return f"{block.get('image') or DEFAULT_NODE_IMAGE}:{block.get('tag') or DEFAULT_NODE_TAG}"
+
+
+def node_state_dir(config: dict) -> Path:
+    return Path(str(section(config, "node").get("state_dir") or DEFAULT_NODE_STATE_DIR)).expanduser()
+
+
 def backup_enabled(config: dict) -> bool:
     return to_bool(section(config, "backup").get("enabled", False))
 
@@ -236,10 +274,19 @@ def validate_config(config: dict) -> None:
     if path is not None and not path.is_file():
         raise ValueError(f"policy.file {path} does not exist")
     extra_records(config)
+    if node_enabled(config):
+        if not LABEL_RE.match(node_hostname(config)):
+            raise ValueError("node.hostname must be a single DNS label such as 'server'")
+        if path is not None and NODE_TAG not in path.read_text():
+            print(
+                f"Warning: policy.file does not mention {NODE_TAG}; add \"tagOwners\": "
+                f"{{\"{NODE_TAG}\": []}} so this server can join the tailnet.",
+                file=sys.stderr,
+            )
     proxy_mode(config)
     placeholders = sorted({domain, base_domain(config)} & PLACEHOLDER_DOMAINS)
-    if "hs.example.com" in placeholders:
-        print("Warning: hs.example.com is a placeholder; certificates will not be issued.", file=sys.stderr)
+    if "vpn.example.com" in placeholders:
+        print("Warning: vpn.example.com is a placeholder; certificates will not be issued.", file=sys.stderr)
 
 
 def load_or_create_secrets(config: dict) -> dict:
@@ -359,6 +406,8 @@ def render_headscale_config(config: dict, provider: integration.OidcProvider | N
 
 def ensure_data_dir(config: dict) -> None:
     hostfs.ensure_writable_directory(str(data_dir(config)))
+    if node_enabled(config):
+        hostfs.ensure_writable_directory(str(node_state_dir(config)))
 
 
 def runtime_overlay(config: dict, provider: integration.OidcProvider | None, fingerprint: str) -> dict:
@@ -372,15 +421,22 @@ def runtime_overlay(config: dict, provider: integration.OidcProvider | None, fin
         hosts.append(provider.local_domain)
     # Reach this VPS's names through Caddy on the host, not public DNS.
     service["extra_hosts"] = [f"{host}:host-gateway" for host in dict.fromkeys(hosts)]
+    ports = []
     if derp_enabled(config):
         port = stun_port(config)
-        service["ports"] = [f"{port}:{port}/udp"]
+        ports.append(f"{port}:{port}/udp")
+    if node_enabled(config):
+        ports.append(f"127.0.0.1:{NODE_CONTROL_PORT}:8080")
+    if ports:
+        service["ports"] = ports
     return {"services": {"headscale": service}}
 
 
 def derive_compose_files(config: dict) -> list[str]:
     files = ["docker-compose.yml"]
     files.append("integrate.yml" if proxy_mode(config) == "integrate" else "caddy.yml")
+    if node_enabled(config):
+        files.append("node.yml")
     return files
 
 
@@ -420,6 +476,9 @@ def compose_env_lines(config: dict) -> list[str]:
     ]
     if proxy_mode(config) == "standalone":
         lines.append(f"HED_CADDYFILE={CADDYFILE.resolve()}")
+    if node_enabled(config):
+        lines.append(f"HEADSCALE_NODE_IMAGE={node_image(config)}")
+        lines.append(f"HEADSCALE_NODE_STATE_DIR={node_state_dir(config)}")
     return lines
 
 
@@ -573,6 +632,78 @@ def settle_oidc(provider: integration.OidcProvider | None) -> list[str]:
     return []
 
 
+def docker_exec(container: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", "exec", container, *args], capture_output=True, text=True)
+
+
+def node_status(timeout: float = 30.0) -> dict:
+    """tailscaled's status, waiting for it to start answering after compose up."""
+    deadline = time.monotonic() + timeout
+    while True:
+        result = docker_exec(NODE_CONTAINER, "tailscale", "status", "--json")
+        if result.stdout.strip():
+            try:
+                return json.loads(result.stdout)
+            except json.JSONDecodeError:
+                pass
+        if time.monotonic() >= deadline:
+            detail = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"{NODE_CONTAINER} is not answering ({detail or 'no output'}).")
+        time.sleep(1)
+
+
+def create_node_key() -> str:
+    """A single-use key, valid for ten minutes, that tags the device tag:server."""
+    # Headscale may still be starting (settle_oidc can restart it just before).
+    deadline = time.monotonic() + 30
+    while True:
+        result = docker_exec(
+            CONTAINER, "headscale", "preauthkeys", "create",
+            "--tags", NODE_TAG, "--expiration", "10m", "--output", "json",
+        )
+        if result.returncode == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    if result.returncode != 0:
+        raise RuntimeError(f"Could not create a pre-auth key for this server: {result.stderr.strip()}")
+    return str(json.loads(result.stdout)["key"])
+
+
+def node_summary(status: dict) -> dict[str, Any]:
+    me = status.get("Self") or {}
+    return {
+        "name": str(me.get("DNSName") or "").rstrip("."),
+        "addresses": list(me.get("TailscaleIPs") or []),
+    }
+
+
+def join_tailnet(config: dict) -> dict[str, Any] | None:
+    """Sign this server's tailscaled in to Headscale, once. Returns its name and addresses."""
+    if not node_enabled(config):
+        return None
+    hostname = node_hostname(config)
+    status = node_status()
+    if status.get("BackendState") != "Running":
+        print(f"Joining this server to the tailnet as {hostname}…")
+        result = docker_exec(
+            NODE_CONTAINER, "tailscale", "up",
+            "--reset",
+            f"--login-server={NODE_CONTROL_URL}",
+            f"--authkey={create_node_key()}",
+            f"--hostname={hostname}",
+            # Keep the host's own resolver; MagicDNS would take over /etc/resolv.conf.
+            "--accept-dns=false",
+            "--timeout=60s",
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"This server could not join the tailnet: {(result.stderr or result.stdout).strip()}")
+        status = node_status()
+    elif str((status.get("Self") or {}).get("HostName") or "") != hostname:
+        docker_exec(NODE_CONTAINER, "tailscale", "set", f"--hostname={hostname}")
+        status = node_status()
+    return node_summary(status)
+
+
 def reload_identity() -> None:
     """Engine hook after shared Caddy starts: load OIDC if Headscale started without it."""
     config = load_config()
@@ -586,7 +717,12 @@ def reload_identity() -> None:
     print("Headscale OIDC: loaded.")
 
 
-def print_summary(config: dict, provider: integration.OidcProvider | None, notes: list[str]) -> None:
+def print_summary(
+    config: dict,
+    provider: integration.OidcProvider | None,
+    notes: list[str],
+    node: dict[str, Any] | None = None,
+) -> None:
     domain = headscale_domain(config)
     print()
     print("=== Deployment summary ===")
@@ -599,6 +735,9 @@ def print_summary(config: dict, provider: integration.OidcProvider | None, notes
         print("  Sign-in:       pre-auth keys only (bash headscale.sh preauthkeys create --user <id>)")
     if magic_dns(config):
         print(f"  MagicDNS:      <device>.{base_domain(config)}")
+    if node is not None:
+        where = ", ".join(node["addresses"]) or "no address yet"
+        print(f"  This server:   {node['name'] or node_hostname(config)} ({where})")
     if derp_enabled(config):
         print(f"  Relay:         embedded DERP (open UDP {stun_port(config)} in the firewall for STUN)")
     else:
@@ -636,14 +775,16 @@ def apply_configuration(*, skip_runtime: bool = False, skip_pull: bool = False) 
     provider = read_provider(config)
     render_runtime_artifacts(config, provider)
     notes: list[str] = []
+    node = None
     if not skip_runtime:
         reconcile_runtime(config, skip_pull=skip_pull)
         notes = settle_oidc(provider)
+        node = join_tailnet(config)
         from scripts.update import record_current_lock
 
         record_current_lock()
     if not edlog.is_quiet():
-        print_summary(config, provider, notes)
+        print_summary(config, provider, notes, node)
     reconcile_backup_schedule()
 
 
