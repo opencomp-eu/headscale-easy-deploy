@@ -58,7 +58,7 @@ suggested_base_domain() {
 }
 
 gather_config() {
-	local base_domain domain data_dir tailnet_domain derp_on proxy_mode proceed
+	local base_domain domain data_dir tailnet_domain derp_on node_on proxy_mode proceed
 
 	print_banner
 	echo -e "  Press Enter to accept a ${CYAN}[default]${RESET}.\n"
@@ -70,7 +70,7 @@ gather_config() {
 	base_domain="$(suggested_base_domain)"
 	[[ -n "${base_domain}" ]] || base_domain="example.com"
 
-	ask domain "Headscale domain (the login server)" "hs.${base_domain}"
+	ask domain "VPN domain (where devices sign in)" "vpn.${base_domain}"
 	base_domain="$(base_domain_from_host "${domain}")"
 	ask data_dir "Headscale data directory (database, keys)" "$(default_data_dir headscale)"
 
@@ -89,6 +89,12 @@ gather_config() {
 	echo "  (still end-to-end encrypted). Running the relay here keeps it on this"
 	echo "  server; it needs UDP 3479 open for STUN."
 	ask_yn derp_on "Run the relay on this server?" "y"
+
+	echo
+	echo -e "${BOLD}  This server on the tailnet${RESET}"
+	echo "  The server joins the tailnet itself (as server.${tailnet_domain}), so people"
+	echo "  on the tailnet can reach it and its services over the private network."
+	ask_yn node_on "Join this server to the tailnet?" "y"
 
 	echo
 	echo -e "${BOLD}  Reverse proxy${RESET}"
@@ -113,6 +119,9 @@ gather_config() {
 		echo "  Relay:       on this server (STUN on UDP 3479)"
 	else
 		echo "  Relay:       Tailscale's public relays"
+	fi
+	if [[ "${node_on}" == "y" ]]; then
+		echo "  This server: server.${tailnet_domain}"
 	fi
 	echo "  Data:        ${data_dir}"
 	echo "  Proxy mode:  ${proxy_mode}"
@@ -140,6 +149,7 @@ update_from_wizard(
     data_dir=${data_dir@Q},
     base_domain=${tailnet_domain@Q},
     derp_enabled=${derp_on@Q} == "y",
+    node_enabled=${node_on@Q} == "y",
     proxy_mode=${proxy_mode@Q},
     path=Path(${DEPLOY_YAML@Q}),
 )

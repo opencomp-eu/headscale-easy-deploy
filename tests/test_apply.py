@@ -44,7 +44,7 @@ def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> integration.Oid
 
 def test_base_domain_must_not_contain_server(tmp_path: Path):
     apply.validate_config(base_config(tmp_path))
-    for bad in ("acme.test", "hs.acme.test"):
+    for bad in ("acme.test", "vpn.acme.test"):
         with pytest.raises(ValueError, match="must not be"):
             apply.validate_config(base_config(tmp_path, dns={"base_domain": bad}))
 
@@ -89,7 +89,7 @@ def test_rendered_config(tmp_path: Path, state: Path, provider):
     apply.render_runtime_artifacts(config, provider)
 
     rendered = yaml.safe_load((state / "config" / "config.yaml").read_text())
-    assert rendered["server_url"] == "https://hs.acme.test"
+    assert rendered["server_url"] == "https://vpn.acme.test"
     assert rendered["dns"]["base_domain"] == "tailnet.acme.test"
     assert rendered["derp"]["server"]["enabled"] is True
     assert rendered["derp"]["server"]["stun_listen_addr"] == "0.0.0.0:3479"
@@ -104,11 +104,15 @@ def test_rendered_config(tmp_path: Path, state: Path, provider):
     assert json.loads((state / "config" / "policy.hujson").read_text()) == apply.DEFAULT_POLICY
 
     overlay = yaml.safe_load((state / "compose" / "runtime.yml").read_text())["services"]["headscale"]
-    assert overlay["ports"] == ["3479:3479/udp"]
-    assert overlay["extra_hosts"] == ["hs.acme.test:host-gateway", "idm.acme.test:host-gateway"]
-    assert (state / "integration" / "caddy.caddy").read_text().startswith("hs.acme.test {")
+    assert overlay["ports"] == ["3479:3479/udp", f"127.0.0.1:{apply.NODE_CONTROL_PORT}:8080"]
+    assert overlay["extra_hosts"] == ["vpn.acme.test:host-gateway", "idm.acme.test:host-gateway"]
+    assert (state / "integration" / "caddy.caddy").read_text().startswith("vpn.acme.test {")
     files = (state / "compose" / "files.txt").read_text()
     assert "integrate.yml" in files and "caddy.yml" not in files
+    assert "node.yml" in files
+    env = (state / "compose.env").read_text()
+    assert "HEADSCALE_NODE_IMAGE=docker.io/tailscale/tailscale:" in env
+    assert f"HEADSCALE_NODE_STATE_DIR={tmp_path / 'node'}" in env
 
 
 def test_config_change_changes_container_label(tmp_path: Path, state: Path, provider):
@@ -122,14 +126,18 @@ def test_config_change_changes_container_label(tmp_path: Path, state: Path, prov
 
 
 def test_without_derp_uses_tailscale_relays_and_no_stun(tmp_path: Path, state: Path):
-    config = base_config(tmp_path, derp={"enabled": False}, proxy={"mode": "standalone"})
+    config = base_config(
+        tmp_path, derp={"enabled": False}, node={"enabled": False}, proxy={"mode": "standalone"}
+    )
     apply.render_runtime_artifacts(config, None)
     rendered = yaml.safe_load((state / "config" / "config.yaml").read_text())
     assert rendered["derp"]["urls"] == [apply.TAILSCALE_DERP_MAP]
     assert "oidc" not in rendered
     overlay = yaml.safe_load((state / "compose" / "runtime.yml").read_text())["services"]["headscale"]
     assert "ports" not in overlay
-    assert "caddy.yml" in (state / "compose" / "files.txt").read_text()
+    files = (state / "compose" / "files.txt").read_text()
+    assert "caddy.yml" in files and "node.yml" not in files
+    assert "HEADSCALE_NODE_IMAGE" not in (state / "compose.env").read_text()
 
 
 def test_operator_policy_file_is_used(tmp_path: Path, state: Path):
@@ -163,3 +171,79 @@ def test_issuer_probe_pins_local_kanidm_to_loopback(provider, monkeypatch):
     )
     assert apply.issuer_reachable(provider)
     assert "--resolve" in seen[0] and "idm.acme.test:443:127.0.0.1" in seen[0]
+
+
+def test_default_policy_lets_the_server_tag_itself():
+    assert apply.DEFAULT_POLICY["tagOwners"] == {apply.NODE_TAG: []}
+
+
+def test_node_hostname_is_one_label(tmp_path: Path):
+    with pytest.raises(ValueError, match="node.hostname"):
+        apply.validate_config(base_config(tmp_path, node={"hostname": "srv.acme"}))
+    apply.validate_config(base_config(tmp_path, node={"enabled": False, "hostname": "srv.acme"}))
+
+
+def test_operator_policy_without_server_tag_warns(tmp_path: Path, capsys):
+    policy = tmp_path / "policy.hujson"
+    policy.write_text('{"grants": []}\n')
+    apply.validate_config(base_config(tmp_path, policy={"file": str(policy)}))
+    assert "tag:server" in capsys.readouterr().err
+
+
+class FakeDocker:
+    """Stands in for docker exec against headscale and headscale_node."""
+
+    def __init__(self, state: str, hostname: str = "server"):
+        self.state = state
+        self.hostname = hostname
+        self.calls: list[tuple[str, ...]] = []
+
+    def status(self) -> str:
+        me = {"HostName": self.hostname, "DNSName": f"{self.hostname}.tailnet.acme.test."}
+        if self.state == "Running":
+            me["TailscaleIPs"] = ["100.64.0.1", "fd7a:115c:a1e0::1"]
+        return json.dumps({"BackendState": self.state, "Self": me})
+
+    def __call__(self, container: str, *args: str) -> subprocess.CompletedProcess:
+        self.calls.append((container, *args))
+        out = ""
+        if args[:2] == ("tailscale", "status"):
+            out = self.status()
+        elif args[:2] == ("headscale", "preauthkeys"):
+            out = json.dumps({"key": "hskey-auth-test"})
+        elif args[:2] == ("tailscale", "up"):
+            self.state = "Running"
+        elif args[:2] == ("tailscale", "set"):
+            self.hostname = args[2].split("=", 1)[1]
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+
+def test_join_tailnet_signs_in_once_with_a_tagged_key(tmp_path: Path, monkeypatch):
+    fake = FakeDocker("NeedsLogin")
+    monkeypatch.setattr(apply, "docker_exec", fake)
+    node = apply.join_tailnet(base_config(tmp_path))
+    assert node == {"name": "server.tailnet.acme.test", "addresses": ["100.64.0.1", "fd7a:115c:a1e0::1"]}
+    key = next(c for c in fake.calls if c[1:3] == ("headscale", "preauthkeys"))
+    assert key[0] == "headscale" and "tag:server" in key and "10m" in key
+    up = next(c for c in fake.calls if c[1:3] == ("tailscale", "up"))
+    assert up[0] == "headscale_node"
+    assert f"--login-server={apply.NODE_CONTROL_URL}" in up
+    assert "--authkey=hskey-auth-test" in up and "--accept-dns=false" in up
+
+    fake.calls.clear()
+    apply.join_tailnet(base_config(tmp_path))
+    assert [c[1:3] for c in fake.calls] == [("tailscale", "status")]
+
+
+def test_join_tailnet_renames_without_signing_in_again(tmp_path: Path, monkeypatch):
+    fake = FakeDocker("Running", hostname="old")
+    monkeypatch.setattr(apply, "docker_exec", fake)
+    node = apply.join_tailnet(base_config(tmp_path))
+    assert ("headscale_node", "tailscale", "set", "--hostname=server") in fake.calls
+    assert not any(c[1:3] == ("tailscale", "up") for c in fake.calls)
+    assert node is not None and node["name"] == "server.tailnet.acme.test"
+
+
+def test_join_tailnet_off(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(apply, "docker_exec", lambda *a: pytest.fail("docker exec called"))
+    assert apply.join_tailnet(base_config(tmp_path, node={"enabled": False})) is None

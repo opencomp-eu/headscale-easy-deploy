@@ -20,6 +20,7 @@ from update_lock import (  # noqa: E402
 CONTAINERS = (
     "headscale",
     "headscale_caddy",
+    "headscale_node",
 )
 
 

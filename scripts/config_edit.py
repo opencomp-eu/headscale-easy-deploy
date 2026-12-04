@@ -57,6 +57,7 @@ def update_from_wizard(
     data_dir: str,
     base_domain: str,
     derp_enabled: bool,
+    node_enabled: bool = True,
     proxy_mode: str,
     path: Path = DEFAULT_DEPLOY_PATH,
 ) -> None:
@@ -71,6 +72,9 @@ def update_from_wizard(
 
     derp = config.setdefault("derp", {})
     derp["enabled"] = derp_enabled
+
+    node = config.setdefault("node", {})
+    node["enabled"] = node_enabled
 
     config["proxy"] = {
         "type": "caddy",

@@ -18,25 +18,44 @@ bash wizard.sh
 
 Before you start:
 
-- Point DNS for the Headscale domain (for example `hs.example.com`) at the server.
-- Open TCP 443 and, with the embedded relay, UDP 3479 (STUN).
+- Point DNS for the login server (for example `vpn.example.com`) at the server.
+- Open TCP 443 and, with the embedded relay, UDP 3479 (STUN). Opening UDP 41641 lets devices reach this server directly instead of through the relay.
 
 ## Joining the tailnet
 
 ```bash
-tailscale up --login-server https://hs.example.com
+tailscale up --login-server https://vpn.example.com
 ```
 
 The command opens a browser at Kanidm. Only members of the Kanidm group **`tailnet-users`** may join. The person who ran the setup wizard is added automatically. Add others to the group in the Kanidm Admin UI (`https://admin.<organisation domain>`), or list it under that person's `groups` in the Kanidm kit's `deploy.yaml`.
 
-On phones and desktops, open Tailscale's settings, choose *Use a custom coordination server* (or *Alternate server*), and enter `https://hs.example.com`.
+On phones and desktops, open Tailscale's settings, choose *Use a custom coordination server* (or *Alternate server*), and enter `https://vpn.example.com`.
 
 Servers and other devices without a browser use a pre-auth key:
 
 ```bash
 bash headscale.sh users list                                  # find the user ID
 bash headscale.sh preauthkeys create --user 1 --expiration 1h
-tailscale up --login-server https://hs.example.com --authkey <key>
+tailscale up --login-server https://vpn.example.com --authkey <key>
+```
+
+## This server on the tailnet
+
+The VPS joins its own tailnet as `server.<dns.base_domain>` (for example `server.tailnet.example.com`). Anyone on the tailnet can then reach it, and every service it publishes, at its tailnet address: SSH, or a service you keep off the public internet. `apply.sh` prints the address under *This server*.
+
+How it works:
+
+- A `tailscaled` container (`headscale_node`) runs in the host's network namespace, so the host gets a `tailscale0` interface.
+- `apply.sh` signs it in once, with a single-use pre-auth key that is valid for ten minutes. It signs in against Headscale on `127.0.0.1:18080`, so it needs neither Caddy nor public DNS.
+- The server joins as `tag:server`, not as a person, so it never expires and does not depend on anyone's account. Its identity lives in `node.state_dir` and is part of backups, so a restore brings the server back at the same address.
+- It keeps the host's own DNS settings (`--accept-dns=false`).
+
+To serve a service's normal name inside the tailnet, map it to the server's tailnet address in `dns.extra_records`. Turn the whole thing off with `node.enabled: false`.
+
+If you set your own `policy.file`, define the tag: `"tagOwners": {"tag:server": []}`.
+
+```bash
+docker exec headscale_node tailscale status    # the tailnet as this server sees it
 ```
 
 ## Administration
@@ -61,6 +80,7 @@ See [`deploy.yaml.example`](deploy.yaml.example). The main settings:
 | `dns.base_domain` | `tailnet.<org>` | MagicDNS suffix: devices are `<name>.tailnet.example.com`. It must not be the Headscale domain or a parent of it. |
 | `dns.nameservers` | Quad9 | Resolvers handed to devices |
 | `dns.extra_records` | none | A/AAAA names answered only inside the tailnet |
+| `node.enabled` | `true` | This server joins the tailnet as `node.hostname` (`server`) |
 | `derp.enabled` | `true` | Run the relay on this server (STUN on `derp.stun_port`, 3479) |
 | `derp.include_tailscale_relays` | `false` | Also offer Tailscale's public relays |
 | `policy.file` | none | Your own [policy](https://headscale.net/stable/ref/policy/) (HuJSON). Without it, every device may reach every other device. |
@@ -83,7 +103,7 @@ On a fresh engine deploy, this kit starts before the shared Caddy, so Kanidm is 
 
 ## Backups
 
-`bash backup.sh` stores `deploy.yaml`, `.headscale-easy-deploy/`, and `headscale.data_dir`. That covers the SQLite database and the server's Noise and DERP keys. Losing the Noise key signs every device out. Use `--cold` for a consistent database copy. Restore with `bash restore.sh --latest --yes`.
+`bash backup.sh` stores `deploy.yaml`, `.headscale-easy-deploy/`, `headscale.data_dir` and `node.state_dir`. That covers the SQLite database, the server's Noise and DERP keys, and this server's own tailnet identity. Losing the Noise key signs every device out. Use `--cold` for a consistent database copy. Restore with `bash restore.sh --latest --yes`.
 
 ## Development
 

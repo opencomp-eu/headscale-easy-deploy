@@ -1,0 +1,31 @@
+---
+# This VPS as a device in its own tailnet. tailscaled runs in the host's
+# network namespace, so the host gets a tailscale0 interface and every service
+# it publishes is reachable on its tailnet address. apply.sh signs it in with
+# a short-lived, tagged pre-auth key; see join_tailnet in scripts/apply.py.
+services:
+  headscale_node:
+    container_name: headscale_node
+    image: ${HEADSCALE_NODE_IMAGE}
+    restart: unless-stopped
+    network_mode: host
+    entrypoint: ["tailscaled"]
+    command:
+      - --state=/var/lib/tailscale/tailscaled.state
+      - --statedir=/var/lib/tailscale
+      - --tun=tailscale0
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ${HEADSCALE_NODE_STATE_DIR}:/var/lib/tailscale
+    depends_on:
+      headscale:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
