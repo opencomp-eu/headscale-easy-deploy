@@ -193,16 +193,19 @@ def test_operator_policy_without_server_tag_warns(tmp_path: Path, capsys):
 class FakeDocker:
     """Stands in for docker exec against headscale and headscale_node."""
 
-    def __init__(self, state: str, hostname: str = "server"):
+    def __init__(self, state: str, hostname: str = "server", starting: list[str] | None = None):
         self.state = state
         self.hostname = hostname
         self.calls: list[tuple[str, ...]] = []
+        # States reported before self.state, as tailscaled does after a restart.
+        self.starting = list(starting or [])
 
     def status(self) -> str:
+        state = self.starting.pop(0) if self.starting else self.state
         me = {"HostName": self.hostname, "DNSName": f"{self.hostname}.tailnet.acme.test."}
-        if self.state == "Running":
+        if state in ("Running", "Starting"):
             me["TailscaleIPs"] = ["100.64.0.1", "fd7a:115c:a1e0::1"]
-        return json.dumps({"BackendState": self.state, "Self": me})
+        return json.dumps({"BackendState": state, "Self": me})
 
     def __call__(self, container: str, *args: str) -> subprocess.CompletedProcess:
         self.calls.append((container, *args))
@@ -322,3 +325,24 @@ def test_refresh_reports_only_real_changes(tmp_path: Path, state: Path, capsys):
     assert "published" in capsys.readouterr().out
     apply.refresh_dns_records(config, node)
     assert "published" not in capsys.readouterr().out
+
+
+def test_join_tailnet_waits_for_a_restarted_node(tmp_path: Path, state: Path, monkeypatch):
+    # After its container is recreated, tailscaled says NoState, then Starting,
+    # then Running with the identity it already had.
+    fake = FakeDocker("Running", starting=["NoState", "Starting"])
+    monkeypatch.setattr(apply, "docker_exec", fake)
+    monkeypatch.setattr(apply.time, "sleep", lambda _: None)
+    node = apply.join_tailnet(base_config(tmp_path))
+    assert not any(c[1:3] == ("tailscale", "up") for c in fake.calls)
+    assert not any(c[1:3] == ("headscale", "preauthkeys") for c in fake.calls)
+    assert node is not None and node["addresses"] == ["100.64.0.1", "fd7a:115c:a1e0::1"]
+
+
+def test_join_tailnet_does_not_sign_in_a_node_that_stays_connecting(tmp_path: Path, state: Path, monkeypatch):
+    fake = FakeDocker("Starting")
+    monkeypatch.setattr(apply, "docker_exec", fake)
+    monkeypatch.setattr(apply, "settled_node_status", lambda timeout=30.0: json.loads(fake.status()))
+    node = apply.join_tailnet(base_config(tmp_path))
+    assert not any(c[1:3] == ("tailscale", "up") for c in fake.calls)
+    assert node is not None and node["addresses"]

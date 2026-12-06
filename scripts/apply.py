@@ -749,6 +749,26 @@ def node_status(timeout: float = 30.0) -> dict:
         time.sleep(1)
 
 
+# tailscaled reports these while it starts and reconnects with the identity it
+# already has. They do not mean it needs to sign in.
+TRANSIENT_NODE_STATES = frozenset({"NoState", "Starting"})
+
+
+def settled_node_status(timeout: float = 30.0) -> dict:
+    """tailscaled's status once it has left its start-up states.
+
+    Right after its container is recreated, tailscaled reports NoState or
+    Starting for a few seconds before Running. Signing in again then would
+    replace a working identity, so wait for it to settle first.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        status = node_status(timeout=max(1.0, deadline - time.monotonic()))
+        if status.get("BackendState") not in TRANSIENT_NODE_STATES or time.monotonic() >= deadline:
+            return status
+        time.sleep(1)
+
+
 def create_node_key() -> str:
     """A single-use key, valid for ten minutes, that tags the device tag:server."""
     # Headscale may still be starting (settle_oidc can restart it just before).
@@ -779,8 +799,14 @@ def join_tailnet(config: dict) -> dict[str, Any] | None:
     if not node_enabled(config):
         return None
     hostname = node_hostname(config)
-    status = node_status()
-    if status.get("BackendState") != "Running":
+    status = settled_node_status()
+    state = status.get("BackendState")
+    if state == "Starting" and (status.get("Self") or {}).get("TailscaleIPs"):
+        # Still connecting after the wait, but it holds an identity: signing in
+        # again would not make the control server any easier to reach.
+        print(f"Warning: {NODE_CONTAINER} is still connecting; not signing it in again.", file=sys.stderr)
+        return node_summary(status)
+    if state != "Running":
         print(f"Joining this server to the tailnet as {hostname}…")
         result = docker_exec(
             NODE_CONTAINER, "tailscale", "up",
