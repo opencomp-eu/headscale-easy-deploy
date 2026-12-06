@@ -39,6 +39,15 @@ INTEGRATION_DIR = STATE_DIR / "integration"
 INTEGRATION_CADDY_FRAGMENT = INTEGRATION_DIR / "caddy.caddy"
 # Mounted read-only at /etc/headscale in the container.
 CONFIG_DIR = STATE_DIR / "config"
+# MagicDNS records. Headscale watches this file and picks up changes without a
+# restart, so it is not part of the config fingerprint.
+EXTRA_RECORDS_NAME = "extra-records.json"
+# Written by easydeploy-engine: names to answer with this server's tailnet
+# addresses, so devices reach its services over the tailnet.
+DNS_SIDECAR = INTEGRATION_DIR / "dns-records.yaml"
+# This server's tailnet addresses from its last join, for applies that render
+# records before (or without) asking tailscaled.
+NODE_STATE_PATH = STATE_DIR / "node.yaml"
 RUNTIME_OVERLAY_PATH = STATE_DIR / "compose" / "runtime.yml"
 COMPOSE_FILES_LIST = STATE_DIR / "compose" / "files.txt"
 # Set while Headscale runs without its OIDC provider (see reload_identity).
@@ -53,7 +62,7 @@ DEFAULT_IMAGE = "docker.io/headscale/headscale"
 DEFAULT_TAG = "0.29.8"
 NODE_CONTAINER = "headscale_node"
 DEFAULT_NODE_IMAGE = "docker.io/tailscale/tailscale"
-DEFAULT_NODE_TAG = "v1.104.7"
+DEFAULT_NODE_TAG = "v1.106.4"
 DEFAULT_NODE_STATE_DIR = "/var/lib/headscale-node"
 DEFAULT_NODE_HOSTNAME = "server"
 # The server's own tailnet device is tagged rather than owned by a person, so
@@ -173,19 +182,102 @@ def nameservers(config: dict) -> list[str]:
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
-def extra_records(config: dict) -> list[dict[str, str]]:
-    raw = section(config, "dns").get("extra_records") or []
+def parse_records(raw: Any, where: str) -> list[dict[str, str]]:
+    raw = raw or []
     if not isinstance(raw, list):
-        raise ValueError("dns.extra_records must be a list")
+        raise ValueError(f"{where} must be a list")
     records = []
     for item in raw:
         if not isinstance(item, dict) or not item.get("name") or not item.get("value"):
-            raise ValueError("each dns.extra_records entry needs name, type, and value")
+            raise ValueError(f"each {where} entry needs name, type, and value")
         kind = str(item.get("type") or "A").strip().upper()
         if kind not in {"A", "AAAA"}:
-            raise ValueError("dns.extra_records type must be A or AAAA")
-        records.append({"name": str(item["name"]).strip(), "type": kind, "value": str(item["value"]).strip()})
+            raise ValueError(f"{where} type must be A or AAAA")
+        value = str(item["value"]).strip()
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError as exc:
+            raise ValueError(f"{where} value {value!r} is not an IP address") from exc
+        if (kind == "A") != (address.version == 4):
+            raise ValueError(f"{where} value {value!r} does not match type {kind}")
+        records.append({"name": str(item["name"]).strip().lower(), "type": kind, "value": value})
     return records
+
+
+def extra_records(config: dict) -> list[dict[str, str]]:
+    return parse_records(section(config, "dns").get("extra_records"), "dns.extra_records")
+
+
+def load_dns_sidecar() -> dict:
+    """The engine's records: {server_names: [...], records: [...]}; empty without it."""
+    if not DNS_SIDECAR.is_file():
+        return {}
+    data = load_yaml(DNS_SIDECAR)
+    names = data.get("server_names") or []
+    if not isinstance(names, list):
+        raise ValueError(f"{DNS_SIDECAR}: server_names must be a list")
+    return {
+        "server_names": [str(name).strip().lower().rstrip(".") for name in names if str(name).strip()],
+        "records": parse_records(data.get("records"), f"{DNS_SIDECAR.name} records"),
+    }
+
+
+def load_node_addresses() -> list[str]:
+    if not NODE_STATE_PATH.is_file():
+        return []
+    addresses = load_yaml(NODE_STATE_PATH).get("addresses") or []
+    return [str(item) for item in addresses] if isinstance(addresses, list) else []
+
+
+def save_node_addresses(addresses: list[str]) -> None:
+    save_yaml(NODE_STATE_PATH, {"addresses": list(addresses)})
+
+
+def dns_records(config: dict, server_addresses: list[str]) -> tuple[list[dict[str, str]], list[str]]:
+    """Every MagicDNS record: deploy.yaml's, then the engine's. Returns (records, notes).
+
+    Each name in the sidecar's server_names gets an A and an AAAA record for
+    this server's tailnet addresses. Until the server has joined there are no
+    addresses, and those names are left out.
+    """
+    sidecar = load_dns_sidecar()
+    notes: list[str] = []
+    records = extra_records(config) + list(sidecar.get("records") or [])
+    names = sidecar.get("server_names") or []
+    login_server = headscale_domain(config)
+    for name in names:
+        if not HOSTNAME_RE.match(name):
+            raise ValueError(f"{DNS_SIDECAR.name}: {name!r} is not a hostname")
+        if name == login_server:
+            # Devices must reach the login server over the internet to sign in.
+            raise ValueError(f"{DNS_SIDECAR.name}: {name} is the login server; it cannot be a tailnet-only name")
+    if names and not server_addresses:
+        notes.append(
+            f"Note: {len(names)} tailnet name(s) wait for this server to join the tailnet "
+            "before MagicDNS answers them."
+        )
+    for name in names:
+        for value in server_addresses:
+            kind = "A" if ipaddress.ip_address(value).version == 4 else "AAAA"
+            records.append({"name": name, "type": kind, "value": value})
+    unique = list({(r["name"], r["type"], r["value"]): r for r in records}.values())
+    return unique, notes
+
+
+def write_extra_records(records: list[dict[str, str]]) -> bool:
+    """Replace the records file atomically. Returns whether its content changed."""
+    path = CONFIG_DIR / EXTRA_RECORDS_NAME
+    text = json.dumps(records, indent=2) + "\n"
+    if path.is_file() and path.read_text() == text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Headscale's watcher re-reads the file on create and rename events, so a
+    # rename never shows it a half-written file.
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+    return True
 
 
 def prefixes(config: dict) -> dict[str, str]:
@@ -274,6 +366,7 @@ def validate_config(config: dict) -> None:
     if path is not None and not path.is_file():
         raise ValueError(f"policy.file {path} does not exist")
     extra_records(config)
+    load_dns_sidecar()
     if node_enabled(config):
         if not LABEL_RE.match(node_hostname(config)):
             raise ValueError("node.hostname must be a single DNS label such as 'server'")
@@ -364,7 +457,8 @@ def headscale_config(config: dict, provider: integration.OidcProvider | None) ->
             "override_local_dns": True,
             "nameservers": {"global": nameservers(config), "split": {}},
             "search_domains": [],
-            "extra_records": extra_records(config),
+            # Never extra_records too: Headscale refuses both.
+            "extra_records_path": f"{CONTAINER_CONFIG_DIR}/{EXTRA_RECORDS_NAME}",
         },
         "unix_socket": "/var/run/headscale/headscale.sock",
         "unix_socket_permission": "0770",
@@ -390,6 +484,9 @@ def render_headscale_config(config: dict, provider: integration.OidcProvider | N
     write_private(CONFIG_DIR / "config.yaml", "# Generated by headscale-easy-deploy apply.sh — edit deploy.yaml instead.\n" + body)
     policy = policy_text(config)
     write_private(CONFIG_DIR / "policy.hujson", policy)
+    # Headscale stats the records file at start; it must exist.
+    records, _ = dns_records(config, load_node_addresses())
+    write_extra_records(records)
     secret_path = CONFIG_DIR / "oidc_client_secret"
     secret = ""
     if provider is not None:
@@ -701,7 +798,38 @@ def join_tailnet(config: dict) -> dict[str, Any] | None:
     elif str((status.get("Self") or {}).get("HostName") or "") != hostname:
         docker_exec(NODE_CONTAINER, "tailscale", "set", f"--hostname={hostname}")
         status = node_status()
-    return node_summary(status)
+    summary = node_summary(status)
+    save_node_addresses(summary["addresses"])
+    return summary
+
+
+def refresh_dns_records(config: dict, node: dict[str, Any] | None) -> list[str]:
+    """Rewrite the MagicDNS records with this server's current addresses."""
+    addresses = node["addresses"] if node is not None else []
+    if node is None and node_enabled(config):
+        addresses = load_node_addresses()
+    records, notes = dns_records(config, addresses)
+    if write_extra_records(records):
+        print(f"MagicDNS: {len(records)} extra record(s) published.")
+    return notes
+
+
+def dns_only() -> None:
+    """Engine hook after it writes the DNS sidecar: refresh records, no restart."""
+    config = load_config()
+    validate_config(config)
+    node = None
+    if node_enabled(config) and subprocess.run(["docker", "inspect", NODE_CONTAINER], capture_output=True).returncode == 0:
+        try:
+            node = node_summary(node_status(timeout=10))
+        except RuntimeError:
+            node = None
+        if node is not None and node["addresses"]:
+            save_node_addresses(node["addresses"])
+        else:
+            node = None
+    for note in refresh_dns_records(config, node):
+        print(note)
 
 
 def reload_identity() -> None:
@@ -780,6 +908,7 @@ def apply_configuration(*, skip_runtime: bool = False, skip_pull: bool = False) 
         reconcile_runtime(config, skip_pull=skip_pull)
         notes = settle_oidc(provider)
         node = join_tailnet(config)
+        notes += refresh_dns_records(config, node)
         from scripts.update import record_current_lock
 
         record_current_lock()
@@ -795,10 +924,15 @@ def main() -> None:
     parser.add_argument("--skip-pull", action="store_true", help="Skip docker compose pull before up")
     parser.add_argument("--reload-identity", action="store_true",
                         help="Restart Headscale if it started before its OIDC issuer was reachable")
+    parser.add_argument("--dns-records", action="store_true",
+                        help="Rewrite MagicDNS records from deploy.yaml and the engine sidecar (no restart)")
     args = parser.parse_args()
     try:
         if args.reload_identity:
             reload_identity()
+            return
+        if args.dns_records:
+            dns_only()
             return
         apply_configuration(skip_runtime=args.skip_runtime, skip_pull=args.skip_pull)
     except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:

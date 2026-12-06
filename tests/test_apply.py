@@ -218,7 +218,7 @@ class FakeDocker:
         return subprocess.CompletedProcess(args, 0, out, "")
 
 
-def test_join_tailnet_signs_in_once_with_a_tagged_key(tmp_path: Path, monkeypatch):
+def test_join_tailnet_signs_in_once_with_a_tagged_key(tmp_path: Path, state: Path, monkeypatch):
     fake = FakeDocker("NeedsLogin")
     monkeypatch.setattr(apply, "docker_exec", fake)
     node = apply.join_tailnet(base_config(tmp_path))
@@ -229,13 +229,14 @@ def test_join_tailnet_signs_in_once_with_a_tagged_key(tmp_path: Path, monkeypatc
     assert up[0] == "headscale_node"
     assert f"--login-server={apply.NODE_CONTROL_URL}" in up
     assert "--authkey=hskey-auth-test" in up and "--accept-dns=false" in up
+    assert apply.load_node_addresses() == ["100.64.0.1", "fd7a:115c:a1e0::1"]
 
     fake.calls.clear()
     apply.join_tailnet(base_config(tmp_path))
     assert [c[1:3] for c in fake.calls] == [("tailscale", "status")]
 
 
-def test_join_tailnet_renames_without_signing_in_again(tmp_path: Path, monkeypatch):
+def test_join_tailnet_renames_without_signing_in_again(tmp_path: Path, state: Path, monkeypatch):
     fake = FakeDocker("Running", hostname="old")
     monkeypatch.setattr(apply, "docker_exec", fake)
     node = apply.join_tailnet(base_config(tmp_path))
@@ -247,3 +248,77 @@ def test_join_tailnet_renames_without_signing_in_again(tmp_path: Path, monkeypat
 def test_join_tailnet_off(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(apply, "docker_exec", lambda *a: pytest.fail("docker exec called"))
     assert apply.join_tailnet(base_config(tmp_path, node={"enabled": False})) is None
+
+
+def write_dns_sidecar(state: Path, **data) -> None:
+    path = state / "integration" / "dns-records.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data))
+
+
+def read_records(state: Path) -> list[dict]:
+    return json.loads((state / "config" / apply.EXTRA_RECORDS_NAME).read_text())
+
+
+def test_records_live_in_a_watched_file(tmp_path: Path, state: Path, provider):
+    record = {"name": "grafana.acme.test", "type": "A", "value": "100.64.0.9"}
+    apply.render_runtime_artifacts(base_config(tmp_path, dns={"base_domain": "tailnet.acme.test", "extra_records": [record]}), provider)
+    dns = yaml.safe_load((state / "config" / "config.yaml").read_text())["dns"]
+    # Headscale refuses extra_records and extra_records_path together.
+    assert "extra_records" not in dns
+    assert dns["extra_records_path"] == f"/etc/headscale/{apply.EXTRA_RECORDS_NAME}"
+    assert read_records(state) == [record]
+
+
+def test_records_file_exists_even_when_empty(tmp_path: Path, state: Path, provider):
+    apply.render_runtime_artifacts(base_config(tmp_path), provider)
+    assert read_records(state) == []
+
+
+def test_engine_server_names_get_this_servers_addresses(tmp_path: Path, state: Path):
+    write_dns_sidecar(state, server_names=["cloud.acme.test", "Admin.acme.test."])
+    records, notes = apply.dns_records(base_config(tmp_path), ["100.64.0.1", "fd7a:115c:a1e0::1"])
+    assert notes == []
+    assert records == [
+        {"name": "cloud.acme.test", "type": "A", "value": "100.64.0.1"},
+        {"name": "cloud.acme.test", "type": "AAAA", "value": "fd7a:115c:a1e0::1"},
+        {"name": "admin.acme.test", "type": "A", "value": "100.64.0.1"},
+        {"name": "admin.acme.test", "type": "AAAA", "value": "fd7a:115c:a1e0::1"},
+    ]
+
+
+def test_server_names_wait_for_the_server_to_join(tmp_path: Path, state: Path):
+    write_dns_sidecar(state, server_names=["cloud.acme.test"])
+    records, notes = apply.dns_records(base_config(tmp_path), [])
+    assert records == [] and "wait" in notes[0]
+
+
+def test_login_server_cannot_be_tailnet_only(tmp_path: Path, state: Path):
+    write_dns_sidecar(state, server_names=["vpn.acme.test"])
+    with pytest.raises(ValueError, match="login server"):
+        apply.dns_records(base_config(tmp_path), ["100.64.0.1"])
+
+
+def test_record_type_must_match_address(tmp_path: Path):
+    bad = {"name": "x.acme.test", "type": "A", "value": "fd7a:115c:a1e0::1"}
+    with pytest.raises(ValueError, match="does not match"):
+        apply.validate_config(base_config(tmp_path, dns={"base_domain": "tailnet.acme.test", "extra_records": [bad]}))
+
+
+def test_records_change_without_recreating_headscale(tmp_path: Path, state: Path, provider):
+    config = base_config(tmp_path)
+    first = apply.render_headscale_config(config, provider)
+    write_dns_sidecar(state, server_names=["cloud.acme.test"])
+    apply.save_node_addresses(["100.64.0.1"])
+    assert apply.render_headscale_config(config, provider) == first
+    assert read_records(state) == [{"name": "cloud.acme.test", "type": "A", "value": "100.64.0.1"}]
+
+
+def test_refresh_reports_only_real_changes(tmp_path: Path, state: Path, capsys):
+    config = base_config(tmp_path)
+    write_dns_sidecar(state, server_names=["cloud.acme.test"])
+    node = {"name": "server.tailnet.acme.test", "addresses": ["100.64.0.1"]}
+    apply.refresh_dns_records(config, node)
+    assert "published" in capsys.readouterr().out
+    apply.refresh_dns_records(config, node)
+    assert "published" not in capsys.readouterr().out

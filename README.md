@@ -52,10 +52,34 @@ How it works:
 
 To serve a service's normal name inside the tailnet, map it to the server's tailnet address in `dns.extra_records`. Turn the whole thing off with `node.enabled: false`.
 
+### MagicDNS records
+
+`apply.sh` writes every MagicDNS record to `.headscale-easy-deploy/config/extra-records.json`. Headscale watches that file, so changed records reach devices without a restart. The file merges two sources:
+
+- `dns.extra_records` in `deploy.yaml`;
+- `.headscale-easy-deploy/integration/dns-records.yaml`, written by easydeploy-engine. Its `server_names` list holds names that answer, inside the tailnet only, with this server's tailnet IPv4 and IPv6 addresses. Its `records` list holds extra explicit records.
+
+```yaml
+# .headscale-easy-deploy/integration/dns-records.yaml
+server_names:
+  - cloud.example.com
+records: []
+```
+
+After changing the sidecar, run `bash apply.sh --dns-records`. It rewrites the file without touching containers. The login server (`headscale.domain`) cannot be a server name, because devices have to reach it over the internet to sign in.
+
 If you set your own `policy.file`, define the tag: `"tagOwners": {"tag:server": []}`.
 
 ```bash
 docker exec headscale_node tailscale status    # the tailnet as this server sees it
+```
+
+## Post-quantum connections
+
+From Tailscale v1.106, WireGuard handshakes add an ML-KEM-768 key exchange to X25519 by default. It applies only when both ends run v1.106 or newer; otherwise they fall back to classical WireGuard. This kit runs the server's own node on v1.106 or newer, and Headscale 0.29.8 or newer is required: it sends each peer its own capability version, which v1.106 uses to choose the hybrid handshake. The connection to Headscale itself still uses a classical Noise handshake.
+
+```bash
+docker exec headscale_node tailscale status --json   # per peer: "wg-v1-ts-pqh-v1" means post-quantum
 ```
 
 ## Administration

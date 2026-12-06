@@ -33,6 +33,8 @@ def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "RUNTIME_OVERLAY_PATH": root / "compose" / "runtime.yml",
         "COMPOSE_FILES_LIST": root / "compose" / "files.txt",
         "OIDC_STATE_PATH": root / "oidc-state.yaml",
+        "DNS_SIDECAR": root / "integration" / "dns-records.yaml",
+        "NODE_STATE_PATH": root / "node.yaml",
         "CADDYFILE": tmp_path / "Caddyfile",
     }
     for name, value in paths.items():
