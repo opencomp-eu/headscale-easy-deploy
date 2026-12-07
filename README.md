@@ -74,6 +74,10 @@ If you set your own `policy.file`, define the tag: `"tagOwners": {"tag:server": 
 docker exec headscale_node tailscale status    # the tailnet as this server sees it
 ```
 
+### Guarded access
+
+easydeploy-engine writes `.headscale-easy-deploy/integration/access.yaml`. With `mode: private` the default policy changes: people's devices (`autogroup:member`) reach this server (`tag:server`) and their own devices (`autogroup:self`), not each other's. A `policy.file` replaces it as before.
+
 ## Post-quantum connections
 
 From Tailscale v1.106, WireGuard handshakes add an ML-KEM-768 key exchange to X25519 by default. It applies only when both ends run v1.106 or newer; otherwise they fall back to classical WireGuard. This kit runs the server's own node on v1.106 or newer, and Headscale 0.29.8 or newer is required: it sends each peer its own capability version, which v1.106 uses to choose the hybrid handshake. The connection to Headscale itself still uses a classical Noise handshake.

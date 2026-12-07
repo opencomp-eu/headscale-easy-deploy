@@ -45,6 +45,10 @@ EXTRA_RECORDS_NAME = "extra-records.json"
 # Written by easydeploy-engine: names to answer with this server's tailnet
 # addresses, so devices reach its services over the tailnet.
 DNS_SIDECAR = INTEGRATION_DIR / "dns-records.yaml"
+# Written by easydeploy-engine: the workspace's access mode. In private mode
+# (Guarded access) the default policy is GUARDED_POLICY.
+ACCESS_SIDECAR = INTEGRATION_DIR / "access.yaml"
+ACCESS_MODES = ("public", "private")
 # This server's tailnet addresses from its last join, for applies that render
 # records before (or without) asking tailscaled.
 NODE_STATE_PATH = STATE_DIR / "node.yaml"
@@ -86,6 +90,15 @@ TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DEFAULT_POLICY = {
     "tagOwners": {NODE_TAG: []},
     "grants": [{"src": ["*"], "dst": ["*"], "ip": ["*"]}],
+}
+# Guarded access: the tailnet exists to reach this server, so people's devices
+# may reach the server and each other's own devices, but not other people's.
+GUARDED_POLICY = {
+    "tagOwners": {NODE_TAG: []},
+    "grants": [
+        {"src": ["autogroup:member"], "dst": [NODE_TAG], "ip": ["*"]},
+        {"src": ["autogroup:member"], "dst": ["autogroup:self"], "ip": ["*"]},
+    ],
 }
 PLACEHOLDER_DOMAINS = frozenset({"vpn.example.com", "example.com", "tailnet.example.com"})
 LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -367,6 +380,12 @@ def validate_config(config: dict) -> None:
         raise ValueError(f"policy.file {path} does not exist")
     extra_records(config)
     load_dns_sidecar()
+    if access_mode() == "private" and path is not None:
+        print(
+            "Note: policy.file is used as is in private access mode; it replaces the "
+            "guarded default that only lets people's devices reach this server and their own devices.",
+            file=sys.stderr,
+        )
     if node_enabled(config):
         if not LABEL_RE.match(node_hostname(config)):
             raise ValueError("node.hostname must be a single DNS label such as 'server'")
@@ -470,11 +489,22 @@ def headscale_config(config: dict, provider: integration.OidcProvider | None) ->
     return rendered
 
 
+def access_mode() -> str:
+    """The engine's access mode: public unless its sidecar says private."""
+    if not ACCESS_SIDECAR.is_file():
+        return "public"
+    mode = str(load_yaml(ACCESS_SIDECAR).get("mode") or "public").strip().lower()
+    if mode not in ACCESS_MODES:
+        raise ValueError(f"{ACCESS_SIDECAR}: mode must be one of {', '.join(ACCESS_MODES)}")
+    return mode
+
+
 def policy_text(config: dict) -> str:
     path = policy_file(config)
     if path is not None:
         return path.read_text()
-    return json.dumps(DEFAULT_POLICY, indent=2) + "\n"
+    policy = GUARDED_POLICY if access_mode() == "private" else DEFAULT_POLICY
+    return json.dumps(policy, indent=2) + "\n"
 
 
 def render_headscale_config(config: dict, provider: integration.OidcProvider | None) -> str:

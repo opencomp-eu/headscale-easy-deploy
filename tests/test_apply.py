@@ -346,3 +346,30 @@ def test_join_tailnet_does_not_sign_in_a_node_that_stays_connecting(tmp_path: Pa
     node = apply.join_tailnet(base_config(tmp_path))
     assert not any(c[1:3] == ("tailscale", "up") for c in fake.calls)
     assert node is not None and node["addresses"]
+
+
+def test_private_access_uses_the_guarded_policy(tmp_path: Path, state: Path):
+    config = base_config(tmp_path)
+    assert json.loads(apply.policy_text(config)) == apply.DEFAULT_POLICY
+    (state / "integration").mkdir(parents=True)
+    (state / "integration" / "access.yaml").write_text("mode: private\n")
+    policy = json.loads(apply.policy_text(config))
+    assert policy == apply.GUARDED_POLICY
+    assert policy["tagOwners"] == {apply.NODE_TAG: []}
+    assert {"src": ["*"], "dst": ["*"], "ip": ["*"]} not in policy["grants"]
+
+
+def test_operator_policy_wins_over_private_access(tmp_path: Path, state: Path):
+    policy = tmp_path / "policy.hujson"
+    policy.write_text('{"grants": []}\n')
+    (state / "integration").mkdir(parents=True)
+    (state / "integration" / "access.yaml").write_text("mode: private\n")
+    config = base_config(tmp_path, policy={"file": str(policy)})
+    assert apply.policy_text(config) == '{"grants": []}\n'
+
+
+def test_unknown_access_mode_is_refused(tmp_path: Path, state: Path):
+    (state / "integration").mkdir(parents=True)
+    (state / "integration" / "access.yaml").write_text("mode: hidden\n")
+    with pytest.raises(ValueError, match="mode must be"):
+        apply.access_mode()
